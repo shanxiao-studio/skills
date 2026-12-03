@@ -6,9 +6,9 @@
     <python> scripts/build_clew.py <工作目录> --check    只检查，不生成文件
 
 工作目录：
-    work.json       {"name": 名称, "summary": 简介, "tags": [标签]}；id 和 revision 由本脚本写回
-    people.txt      名字 | 别名 | 简介
-    relations.txt   A > B | 大类 | A 是 B 的… / B 是 A 的…，或 A = B | 大类 | 称呼
+    work.json       {"name": 名称, "summary": 简介, "tags": [标签], "progress": 可选时间线}；id 和 revision 由本脚本写回
+    people.txt      名字 | 别名 | 简介 [| 首次出场刻度ID]
+    relations.txt   A > B | 大类 | A 是 B 的… / B 是 A 的… [| 生效刻度ID]，或 A = B | 大类 | 称呼 [| 生效刻度ID]
     images/         fetch_images.py 生成的头像（<名字>.png）和封面（_cover.png），可选
 
 输出 <工作目录>/<名称>.clew。每次生成 revision 加 1，线团导入时会认出这是同一份关系图的新版本。
@@ -32,6 +32,13 @@ CATEGORIES = {
     "社交": "social", "social": "social",
     "其他": "other", "other": "other",
 }
+PROGRESS_KINDS = {
+    "chapter": "chapter", "章": "chapter", "章节": "chapter", "章節": "chapter", "回": "chapter",
+    "episode": "episode", "集": "episode", "集数": "episode", "集數": "episode",
+    "act": "act", "幕": "act",
+    "date": "date", "日期": "date",
+    "custom": "custom", "自定义": "custom", "自訂": "custom",
+}
 AVATAR_SIZE = 512
 COVER_LONG_EDGE = 1600
 COVER_FILE = "_cover.png"
@@ -45,25 +52,83 @@ def problem(message):
     problems.append(message)
 
 
-def lines(path):
+def raw_lines(path):
     if not path.exists():
         sys.exit(f"✗ 没有 {path.name}")
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        line = line.strip()
-        if line and not line.startswith("#"):
-            yield number, line
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#"):
+            yield number, raw, stripped
 
 
-def read_people(path):
-    people = []
-    for number, line in lines(path):
-        parts = [part.strip() for part in line.split("|")]
-        parts += [""] * (3 - len(parts))
-        if len(parts) != 3 or not parts[0]:
-            problem(f"{path.name}:{number} 应该是「名字 | 别名 | 简介」（简介里不能有「|」）")
+def read_progress(meta):
+    raw = meta.get("progress")
+    if raw is None:
+        return None, {}
+    if not isinstance(raw, dict):
+        problem("work.json 的 progress 必须是对象：{\"kind\": \"chapter\", \"ticks\": [...]}")
+        return None, {}
+    raw_kind = str(raw.get("kind", "")).strip()
+    kind = PROGRESS_KINDS.get(raw_kind) or PROGRESS_KINDS.get(raw_kind.lower())
+    if not kind:
+        problem(f"work.json 的 progress.kind「{raw_kind}」无效，只能是 chapter / episode / act / date / custom")
+    raw_ticks = raw.get("ticks")
+    if not isinstance(raw_ticks, list) or not raw_ticks:
+        problem("work.json 的 progress.ticks 必须是非空数组")
+        return None, {}
+
+    ticks = []
+    tick_order = {}
+    for index, item in enumerate(raw_ticks, 1):
+        if not isinstance(item, dict):
+            problem(f"work.json 的 progress.ticks 第 {index} 项必须是对象：{{\"id\": ..., \"label\": ...}}")
             continue
-        aliases = [alias.strip() for alias in ALIAS_SEPARATORS.split(parts[1]) if alias.strip()]
-        people.append({"name": parts[0], "aliases": aliases, "bio": parts[2]})
+        tick_id = str(item.get("id", "")).strip()
+        label = str(item.get("label", "")).strip()
+        if not tick_id or not label:
+            problem(f"work.json 的 progress.ticks 第 {index} 项缺少 id 或 label")
+            continue
+        if tick_id in tick_order:
+            problem(f"work.json 的 progress.ticks 里刻度 id「{tick_id}」重复")
+            continue
+        tick_order[tick_id] = len(ticks)
+        ticks.append({"id": tick_id, "label": label})
+
+    if not kind or not ticks:
+        return None, {}
+    return {"kind": kind, "ticks": ticks}, tick_order
+
+
+def check_tick(tick_id, tick_order, location):
+    if not tick_id:
+        return None
+    if not tick_order:
+        problem(f"{location} 写了时间线刻度「{tick_id}」，但 work.json 里没有定义 progress")
+        return None
+    if tick_id not in tick_order:
+        problem(f"{location} 引用了不存在的时间线刻度「{tick_id}」")
+        return None
+    return tick_id
+
+
+def sort_segments(segments, tick_order):
+    return sorted(segments, key=lambda item: -1 if item.get("from") is None else tick_order[item["from"]])
+
+
+def read_people(path, tick_order):
+    people = []
+    for number, _, line in raw_lines(path):
+        parts = [part.strip() for part in line.split("|")]
+        if len(parts) < 1 or len(parts) > 4 or not parts[0]:
+            problem(f"{path.name}:{number} 应该是「名字 | 别名 | 简介」或「名字 | 别名 | 简介 | 首次出场刻度ID」（简介里不能有「|」）")
+            continue
+        parts += [""] * (4 - len(parts))
+        name, raw_aliases, bio_text, raw_first = parts
+        aliases = [alias.strip() for alias in ALIAS_SEPARATORS.split(raw_aliases) if alias.strip()]
+        first_appears = check_tick(raw_first, tick_order, f"{path.name}:{number}")
+        bio = [{"text": bio_text}] if bio_text else []
+        people.append({"name": name, "aliases": aliases, "firstAppears": first_appears, "bio": bio})
+
     names = [person["name"] for person in people]
     duplicates = sorted({name for name in names if names.count(name) > 1})
     if duplicates:
@@ -71,16 +136,19 @@ def read_people(path):
     return people
 
 
-def read_relations(path, names):
-    relations, pairs = [], {}
-    for number, line in lines(path):
+def read_relations(path, names, tick_order):
+    grouped = {}
+    order = []
+    for number, _, line in raw_lines(path):
         parts = [part.strip() for part in line.split("|")]
         if len(parts) == 2:
             parts.append("")
-        if len(parts) != 3:
-            problem(f"{path.name}:{number} 应该是「A > B | 大类 | 称呼」")
+        if len(parts) < 3 or len(parts) > 4:
+            problem(f"{path.name}:{number} 应该是「A > B | 大类 | 称呼」或「A > B | 大类 | 称呼 | 生效刻度ID」")
             continue
-        ends, category, labels = parts
+        if len(parts) == 3:
+            parts.append("")
+        ends, category, labels, raw_tick = parts
         symmetric = "=" in ends
         a, _, b = (end.strip() for end in ends.partition("=" if symmetric else ">"))
         if not symmetric and ">" not in ends:
@@ -96,14 +164,86 @@ def read_relations(path, names):
         if category not in CATEGORIES:
             problem(f"{path.name}:{number} 不认识的大类「{category}」，只能是 亲属 / 情感 / 敌对 / 从属 / 社交 / 其他")
             continue
-        pair = frozenset((a, b))
-        if pair in pairs:
-            problem(f"{path.name}:{number} {a} 和 {b} 之间已经有一根线了（第 {pairs[pair]} 行），多层关系用「 · 」写在同一行")
+        tick_id = check_tick(raw_tick, tick_order, f"{path.name}:{number}")
+        if raw_tick and tick_id is None:
             continue
-        pairs[pair] = number
+
         label, _, reverse = (text.strip() for text in labels.partition("/"))
-        relations.append({"a": a, "b": b, "category": CATEGORIES[category], "symmetric": symmetric,
-                          "label": label or None, "reverse": None if symmetric else (reverse or None)})
+        label = label or None
+        reverse = None if symmetric else (reverse or None)
+
+        pair = frozenset((a, b))
+        entry = {
+            "line": number,
+            "a": a,
+            "b": b,
+            "category": CATEGORIES[category],
+            "symmetric": symmetric,
+            "label": label,
+            "reverse": reverse,
+            "from": tick_id,
+        }
+        if pair not in grouped:
+            grouped[pair] = [entry]
+            order.append(pair)
+        else:
+            if not tick_order:
+                first_line = grouped[pair][0]["line"]
+                problem(f"{path.name}:{number} {a} 和 {b} 之间已经有一根线了（第 {first_line} 行），多层关系用「 · 」写在同一行")
+                continue
+            existing_same = next((item for item in grouped[pair] if item["from"] == tick_id), None)
+            if existing_same:
+                tick_desc = f"刻度「{tick_id}」" if tick_id else "最开始"
+                problem(f"{path.name}:{number} {a} 和 {b} 在{tick_desc}已经写过关系（第 {existing_same['line']} 行）")
+                continue
+            grouped[pair].append(entry)
+
+    relations = []
+    for pair in order:
+        items = grouped[pair]
+        if tick_order:
+            items = sort_segments(items, tick_order)
+        all_symmetric = all(item["symmetric"] for item in items)
+        # 基准方向：优先取第一条有方向记录的 (from=b, to=a)，否则取第一条的 (a, b)。
+        directed = next((item for item in items if not item["symmetric"]), None)
+        if all_symmetric:
+            base_from, base_to = items[0]["a"], items[0]["b"]
+        else:
+            base_from, base_to = directed["b"], directed["a"]
+
+        segments = []
+        for item in items:
+            seg = {"category": item["category"]}
+            if item["from"] is not None:
+                seg["from"] = item["from"]
+            if all_symmetric:
+                if item["label"]:
+                    seg["label"] = item["label"]
+            elif item["symmetric"]:
+                # 关系整体不对称，但当前分段对称：两方向写相同称呼。
+                if item["label"]:
+                    seg["label"] = item["label"]
+                    seg["reverseLabel"] = item["label"]
+            else:
+                # 「A 是 B 的 X / B 是 A 的 Y」对应 from=B → to=A。
+                if item["b"] == base_from and item["a"] == base_to:
+                    if item["label"]:
+                        seg["label"] = item["label"]
+                    if item["reverse"]:
+                        seg["reverseLabel"] = item["reverse"]
+                else:
+                    if item["reverse"]:
+                        seg["label"] = item["reverse"]
+                    if item["label"]:
+                        seg["reverseLabel"] = item["label"]
+            segments.append(seg)
+
+        relations.append({
+            "from": base_from,
+            "to": base_to,
+            "symmetric": all_symmetric,
+            "segments": segments,
+        })
     return relations
 
 
@@ -142,9 +282,10 @@ def main():
     if not meta.get("name"):
         problem("work.json 缺少 name")
 
-    people = read_people(work / "people.txt")
+    progress, tick_order = read_progress(meta)
+    people = read_people(work / "people.txt", tick_order)
     names = {person["name"] for person in people}
-    relations = read_relations(work / "relations.txt", names)
+    relations = read_relations(work / "relations.txt", names, tick_order)
 
     images = work / "images"
     known_images = {path.stem for path in images.glob("*.png")} if images.exists() else set()
@@ -158,12 +299,13 @@ def main():
             print(f"  {line}")
         sys.exit(1)
 
-    connected = {name for relation in relations for name in (relation["a"], relation["b"])}
+    connected = {name for relation in relations for name in (relation["from"], relation["to"])}
     isolated = [person["name"] for person in people if person["name"] not in connected]
     without_avatar = [person["name"] for person in people if person["name"] not in known_images]
+    progress_summary = f"，{len(progress['ticks'])} 个时间线刻度" if progress else ""
 
     if check_only:
-        print(f"✓ 检查通过：{len(people)} 个人物，{len(relations)} 根线，{len(people) - len(without_avatar)} 个有头像")
+        print(f"✓ 检查通过：{len(people)} 个人物，{len(relations)} 根线{progress_summary}，{len(people) - len(without_avatar)} 个有头像")
         if isolated:
             print(f"! 没有任何关系的人物：{'、'.join(isolated)}")
         return
@@ -183,28 +325,23 @@ def main():
         if person["name"] in known_images:
             entry["avatar"] = f"images/{entry['id']}.heic"
             files[entry["avatar"]] = heic(images / f"{person['name']}.png", AVATAR_SIZE, square=True)
+        if person["firstAppears"]:
+            entry["firstAppears"] = person["firstAppears"]
         if person["bio"]:
-            entry["bio"] = [{"text": person["bio"]}]
+            entry["bio"] = person["bio"]
         people_json.append(entry)
 
     relations_json = []
     for relation in relations:
-        a, b = ids[relation["a"]], ids[relation["b"]]
-        key = "relation:" + "|".join(sorted((relation["a"], relation["b"])))
-        segment = {"category": relation["category"]}
-        if relation["symmetric"]:
-            source, target = a, b
-            if relation["label"]:
-                segment["label"] = relation["label"]
-        else:
-            # 「A 是 B 的 X / B 是 A 的 Y」存成 from B → to A：B 看 A 是 X，A 看 B 是 Y。
-            source, target = b, a
-            if relation["label"]:
-                segment["label"] = relation["label"]
-            if relation["reverse"]:
-                segment["reverseLabel"] = relation["reverse"]
-        relations_json.append({"id": str(uuid.uuid5(namespace, key)).upper(), "from": source, "to": target,
-                               "symmetric": relation["symmetric"], "segments": [segment]})
+        source, target = ids[relation["from"]], ids[relation["to"]]
+        key = "relation:" + "|".join(sorted((relation["from"], relation["to"])))
+        relations_json.append({
+            "id": str(uuid.uuid5(namespace, key)).upper(),
+            "from": source,
+            "to": target,
+            "symmetric": relation["symmetric"],
+            "segments": relation["segments"],
+        })
 
     clew = {"id": str(uuid.uuid5(namespace, "clew")).upper(), "name": meta["name"]}
     if meta.get("summary"):
@@ -214,6 +351,8 @@ def main():
     if (images / COVER_FILE).exists():
         clew["cover"] = "images/cover.heic"
         files["images/cover.heic"] = heic(images / COVER_FILE, COVER_LONG_EDGE, square=False)
+    if progress:
+        clew["progress"] = progress
     clew["people"] = people_json
     clew["relations"] = relations_json
 
@@ -230,7 +369,7 @@ def main():
     work_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     print(f"✓ {out}")
-    print(f"  {len(people_json)} 个人物，{len(relations_json)} 根线，"
+    print(f"  {len(people_json)} 个人物，{len(relations_json)} 根线{progress_summary}，"
           f"{len(people_json) - len(without_avatar)} 个有头像，第 {meta['revision']} 版，{out.stat().st_size // 1024} KB")
     if without_avatar:
         print(f"! 没有头像（显示名字首字）：{'、'.join(without_avatar)}")
