@@ -44,12 +44,60 @@ COVER_LONG_EDGE = 1600
 COVER_FILE = "_cover.png"
 COMFORTABLE_PEOPLE = 500
 ALIAS_SEPARATORS = re.compile(r"[,，、]")
+CJK_TICK_MAX_CHARS = 10
+LATIN_TICK_MAX_CHARS = 24
+CJK_LABEL_MAX_CHARS = 8
+LATIN_LABEL_MAX_CHARS = 28
+TICK_VERBOSE_SEPARATORS = ("·", "：", ":", "—", " – ", " - ")
+DIRTY_TITLE_TOKENS = ("全景人物", "全人物", "全五季", "谱系")
+SCREEN_TAGS = {
+    "剧集", "电视剧", "美剧", "英剧", "韩剧", "日剧", "国产剧", "电影", "动画", "动漫", "番剧",
+    "tv", "series", "tv series", "film", "movie", "anime", "drama", "animation",
+}
+LIT_TAGS = {
+    "书", "小说", "名著", "文学", "历史", "武侠", "推理",
+    "book", "novel", "literature", "history", "classic",
+}
 
 problems = []
 
 
 def problem(message):
     problems.append(message)
+
+
+def is_cjk_text(text):
+    return any("\u3000" <= ch <= "\u9fff" or "\uac00" <= ch <= "\ud7af" for ch in text)
+
+
+def check_title_purity(title):
+    if any(tok in title for tok in DIRTY_TITLE_TOKENS):
+        problem(f"work.json 的 name「{title}」包含非作品名后缀（请精简为纯净作品名）")
+    elif is_cjk_text(title) and re.search(r"[（(]\s*[A-Za-z]", title):
+        problem(f"work.json 的 name「{title}」包含括号英文（请去掉括号英文，保持标题纯净）")
+
+
+def check_tick_conciseness(label, tick_id):
+    if any(sep in label for sep in TICK_VERBOSE_SEPARATORS):
+        problem(f"时间线刻度「{tick_id}: {label}」包含副标题分隔符，请精简为纯刻度（如「第 1 季」「第 1 集」）")
+        return
+    compact = re.sub(r"\s+", "", label)
+    if is_cjk_text(label):
+        if len(compact) > CJK_TICK_MAX_CHARS:
+            problem(f"时间线刻度「{tick_id}: {label}」过长（{len(compact)} 字，上限 {CJK_TICK_MAX_CHARS} 字）")
+    elif len(label) > LATIN_TICK_MAX_CHARS:
+        problem(f"时间线刻度「{tick_id}: {label}」过长（{len(label)} 字符，上限 {LATIN_TICK_MAX_CHARS}）")
+
+
+def check_label_conciseness(label, location):
+    if not label:
+        return
+    compact = re.sub(r"\s+", "", label)
+    if is_cjk_text(label):
+        if len(compact) > CJK_LABEL_MAX_CHARS:
+            problem(f"{location} 称呼「{label}」过长（{len(compact)} 字，上限 {CJK_LABEL_MAX_CHARS} 字，请精简）")
+    elif len(label) > LATIN_LABEL_MAX_CHARS:
+        problem(f"{location} 称呼「{label}」过长（{len(label)} 字符，上限 {LATIN_LABEL_MAX_CHARS}，请精简）")
 
 
 def raw_lines(path):
@@ -91,6 +139,7 @@ def read_progress(meta):
         if tick_id in tick_order:
             problem(f"work.json 的 progress.ticks 里刻度 id「{tick_id}」重复")
             continue
+        check_tick_conciseness(label, tick_id)
         tick_order[tick_id] = len(ticks)
         ticks.append({"id": tick_id, "label": label})
 
@@ -124,6 +173,8 @@ def read_people(path, tick_order):
             continue
         parts += [""] * (4 - len(parts))
         name, raw_aliases, bio_text, raw_first = parts
+        if any(ch in name for ch in "()（）"):
+            problem(f"{path.name}:{number} 人物主名「{name}」含括号，请把别名移到第 2 列 aliases")
         aliases = [alias.strip() for alias in ALIAS_SEPARATORS.split(raw_aliases) if alias.strip()]
         first_appears = check_tick(raw_first, tick_order, f"{path.name}:{number}")
         bio = [{"text": bio_text}] if bio_text else []
@@ -171,6 +222,13 @@ def read_relations(path, names, tick_order):
         label, _, reverse = (text.strip() for text in labels.partition("/"))
         label = label or None
         reverse = None if symmetric else (reverse or None)
+        if not label:
+            problem(f"{path.name}:{number} 缺少称呼")
+        if not symmetric and not reverse:
+            problem(f"{path.name}:{number} 非对称关系「{a} > {b}」缺少反向称呼（请用「正向 / 反向」写全，或对称关系改用 =）")
+        check_label_conciseness(label, f"{path.name}:{number}")
+        if reverse:
+            check_label_conciseness(reverse, f"{path.name}:{number}")
 
         pair = frozenset((a, b))
         entry = {
@@ -281,17 +339,39 @@ def main():
     meta = json.loads(work_file.read_text(encoding="utf-8"))
     if not meta.get("name"):
         problem("work.json 缺少 name")
+    else:
+        check_title_purity(str(meta["name"]).strip())
 
     progress, tick_order = read_progress(meta)
     people = read_people(work / "people.txt", tick_order)
     names = {person["name"] for person in people}
     relations = read_relations(work / "relations.txt", names, tick_order)
 
+    # 精品质量门禁：时间线有效性、别名、影视头像覆盖率
+    if progress:
+        fa_distinct = len({p["firstAppears"] for p in people if p["firstAppears"]})
+        if len(people) >= 10 and fa_distinct <= 1:
+            problem("开启了时间线，但所有人物都在同一刻度出场（空壳时间线）；纯静态谱系请去掉 progress")
+        multi_seg = sum(1 for r in relations if len(r["segments"]) > 1)
+        if multi_seg == 0:
+            problem("开启了时间线，但没有任何关系演变分段；纯静态谱系请去掉 progress，剧情类请补充关键关系演变")
+    if len(people) >= 15 and not any(p["aliases"] for p in people):
+        problem("所有人物均未填写别名（aliases），请为重要人物补全常见别名方便搜索")
+
     images = work / "images"
     known_images = {path.stem for path in images.glob("*.png")} if images.exists() else set()
     strays = sorted(known_images - names - {Path(COVER_FILE).stem})
     if strays:
         problem(f"images/ 里这些图片对不上人物（改名后记得改图片名或 images.tsv）：{'、'.join(strays)}")
+
+    tags_lower = {str(t).strip().lower() for t in (meta.get("tags") or [])}
+    is_screen_only = bool(tags_lower & SCREEN_TAGS) and not bool(tags_lower & LIT_TAGS)
+    if is_screen_only:
+        missing_av = [p["name"] for p in people if p["name"] not in known_images]
+        if missing_av:
+            sample = "、".join(missing_av[:8])
+            suffix = f" 等 {len(missing_av)} 人" if len(missing_av) > 8 else ""
+            problem(f"影视/动画作品必须 100% 配齐剧照头像，当前缺少：{sample}{suffix}")
 
     if problems:
         print(f"✗ 有 {len(problems)} 处要改：")
