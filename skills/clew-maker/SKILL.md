@@ -2,7 +2,7 @@
 name: clew-maker
 slug: clew-maker
 displayName: 线团人物关系图制作
-version: 1.4.0
+version: 1.4.1
 summary: 为线团 App 制作可导入的人物关系图
 license: Proprietary
 description: 为「线团 Clew」App 制作人物关系图：按真实的书、剧集、电影、动画、历史或用户给的文本查资料，整理人物和关系，找剧照或插画做头像，生成能直接导入线团的 .clew 文件。用户提到线团、线团技能、Clew、.clew，或者想要某部作品（红楼梦、权力的游戏、某部剧、某本小说）的人物关系图、人物关系网、角色关系导入手机时，都应该使用本技能，即使没有说「clew」。Makes character-relationship maps for the Clew iOS app from real books, TV series, films or user-supplied text, with portrait avatars, as an importable .clew file — use whenever someone mentions the Clew skill or wants a "who's who" / character map of a work for Clew.
@@ -14,7 +14,7 @@ description: 为「线团 Clew」App 制作人物关系图：按真实的书、�
 
 用户要的是「看剧看书时随手查谁是谁」，所以**准确比多**重要：一根编出来的关系会让用户误解剧情，比少一根更糟。
 
-本技能版本：**1.4.0**。
+本技能版本：**1.4.1**。
 
 ## 0. 开始之前
 
@@ -61,8 +61,8 @@ description: 为「线团 Clew」App 制作人物关系图：按真实的书、�
 
 建工作目录：默认在用户的文稿或主目录下的 `线团/<作品名>/`，告诉用户放在哪了。写四个文件——格式和例子见 [references/format.md](references/format.md)，**写之前先读它**：
 
-- `work.json`：名称、简介、标签；开启时间线时加 `progress`（`kind` + 有序 `ticks`）。
-- `people.txt`：每行一个人物，`名字 | 别名 | 简介`（开时间线时可加第 4 列 `| 首次出场刻度ID`）。
+- `work.json`：名称、简介、标签；开启时间线时加 `progress`（`kind` + 有序 `ticks`）；存在明显家族/阵营/门派/部门的群像图可加 `groups`。
+- `people.txt`：每行一个人物，`名字 | 别名 | 简介`（开时间线加第 4 列 `| 首次出场刻度ID`，有分组加第 5 列 `| 分组ID`）。
 - `relations.txt`：每行一根线，`A > B | 大类 | A 是 B 的… / B 是 A 的…`，对称关系用 `A = B`（开时间线时可加第 4 列 `| 生效刻度ID`，同一对人物随时间线变化可写多行）。
 - `sources.md`：查过的资料。
 

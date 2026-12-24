@@ -39,6 +39,14 @@ PROGRESS_KINDS = {
     "date": "date", "日期": "date",
     "custom": "custom", "自定义": "custom", "自訂": "custom",
 }
+GROUP_COLORS = {
+    "red", "orange", "yellow", "green", "mint", "teal", "cyan",
+    "blue", "indigo", "purple", "pink", "brown", "gray",
+}
+DEFAULT_GROUP_PALETTE = [
+    "indigo", "orange", "teal", "pink", "green", "purple",
+    "blue", "red", "brown", "cyan", "mint", "yellow", "gray",
+]
 AVATAR_SIZE = 512
 COVER_LONG_EDGE = 1600
 COVER_FILE = "_cover.png"
@@ -164,21 +172,72 @@ def sort_segments(segments, tick_order):
     return sorted(segments, key=lambda item: -1 if item.get("from") is None else tick_order[item["from"]])
 
 
-def read_people(path, tick_order):
+def read_groups(meta):
+    raw = meta.get("groups")
+    if raw is None:
+        return [], set()
+    if not isinstance(raw, list):
+        problem("work.json 的 groups 必须是数组：[{\"id\": ..., \"name\": ..., \"color\": ...}]")
+        return [], set()
+    groups = []
+    seen_ids = set()
+    seen_names = set()
+    used_colors = []
+    for index, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            problem(f"work.json 的 groups 第 {index} 项必须是对象")
+            continue
+        raw_id = item.get("id")
+        raw_name = item.get("name")
+        gid = str(raw_id).strip() if raw_id is not None else ""
+        name = str(raw_name).strip() if raw_name is not None else ""
+        if not gid or not name:
+            problem(f"work.json 的 groups 第 {index} 项缺少 id 或 name")
+            continue
+        if gid in seen_ids:
+            problem(f"work.json 的 groups 里 id「{gid}」重复")
+            continue
+        norm_name = name.casefold()
+        if norm_name in seen_names:
+            problem(f"work.json 的 groups 里名称「{name}」重复")
+            continue
+        raw_color_val = item.get("color")
+        raw_color = str(raw_color_val).strip().lower() if raw_color_val is not None else ""
+        if raw_color and raw_color not in GROUP_COLORS:
+            problem(f"work.json 的 groups「{name}」颜色「{raw_color}」无效，只能是 13 个系统色名")
+            continue
+        if not raw_color:
+            raw_color = next((c for c in DEFAULT_GROUP_PALETTE if c not in used_colors), DEFAULT_GROUP_PALETTE[len(used_colors) % len(DEFAULT_GROUP_PALETTE)])
+        seen_ids.add(gid)
+        seen_names.add(norm_name)
+        used_colors.append(raw_color)
+        groups.append({"id": gid, "name": name, "color": raw_color})
+    return groups, seen_ids
+
+
+def read_people(path, tick_order, group_ids):
     people = []
     for number, _, line in raw_lines(path):
         parts = [part.strip() for part in line.split("|")]
-        if len(parts) < 1 or len(parts) > 4 or not parts[0]:
-            problem(f"{path.name}:{number} 应该是「名字 | 别名 | 简介」或「名字 | 别名 | 简介 | 首次出场刻度ID」（简介里不能有「|」）")
+        if len(parts) < 1 or len(parts) > 5 or not parts[0]:
+            problem(f"{path.name}:{number} 应该是「名字 | 别名 | 简介 [| 首次出场刻度ID [| 分组ID]]」（简介里不能有「|」）")
             continue
-        parts += [""] * (4 - len(parts))
-        name, raw_aliases, bio_text, raw_first = parts
+        parts += [""] * (5 - len(parts))
+        name, raw_aliases, bio_text, raw_first, raw_group = parts
         if any(ch in name for ch in "()（）"):
             problem(f"{path.name}:{number} 人物主名「{name}」含括号，请把别名移到第 2 列 aliases")
         aliases = [alias.strip() for alias in ALIAS_SEPARATORS.split(raw_aliases) if alias.strip()]
         first_appears = check_tick(raw_first, tick_order, f"{path.name}:{number}")
+        group_id = None
+        if raw_group:
+            if not group_ids:
+                problem(f"{path.name}:{number} 写了分组「{raw_group}」，但 work.json 里没有定义 groups")
+            elif raw_group not in group_ids:
+                problem(f"{path.name}:{number} 引用了不存在的分组「{raw_group}」")
+            else:
+                group_id = raw_group
         bio = [{"text": bio_text}] if bio_text else []
-        people.append({"name": name, "aliases": aliases, "firstAppears": first_appears, "bio": bio})
+        people.append({"name": name, "aliases": aliases, "firstAppears": first_appears, "group": group_id, "bio": bio})
 
     names = [person["name"] for person in people]
     duplicates = sorted({name for name in names if names.count(name) > 1})
@@ -343,7 +402,8 @@ def main():
         check_title_purity(str(meta["name"]).strip())
 
     progress, tick_order = read_progress(meta)
-    people = read_people(work / "people.txt", tick_order)
+    groups, group_ids = read_groups(meta)
+    people = read_people(work / "people.txt", tick_order, group_ids)
     names = {person["name"] for person in people}
     relations = read_relations(work / "relations.txt", names, tick_order)
 
@@ -407,6 +467,8 @@ def main():
             files[entry["avatar"]] = heic(images / f"{person['name']}.png", AVATAR_SIZE, square=True)
         if person["firstAppears"]:
             entry["firstAppears"] = person["firstAppears"]
+        if person["group"]:
+            entry["group"] = person["group"]
         if person["bio"]:
             entry["bio"] = person["bio"]
         people_json.append(entry)
@@ -433,6 +495,8 @@ def main():
         files["images/cover.heic"] = heic(images / COVER_FILE, COVER_LONG_EDGE, square=False)
     if progress:
         clew["progress"] = progress
+    if groups:
+        clew["groups"] = groups
     clew["people"] = people_json
     clew["relations"] = relations_json
 
